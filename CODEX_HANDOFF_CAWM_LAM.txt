@@ -1,0 +1,328 @@
+CODEX HANDOFF: CAWM + LAM on DriveDreamer2 (wo_img)
+
+Repo:
+- Local project path: D:/DriveDreamer2-main
+- GitHub repo for sync: https://github.com/axbhb/Causal-Latent-Alignment.git
+- Branch pushed: main
+- Latest commit prepared for server sync: 8b85bff
+
+User Goal:
+- Build a core implementation of:
+  Causal Auxiliary World Model (CAWM) + Latent Alignment Module (LAM)
+- Base project: DriveDreamer2
+- Scope of this phase:
+  - wo_img only
+  - freeze the original DriveDreamer2 backbone
+  - do not retrain the original world model
+  - do not implement intervention training yet
+  - do not implement full paper evaluation yet
+
+High-Level Idea:
+- The original DriveDreamer2 pipeline already injects structural conditions as:
+  - HDMap downsampled features
+  - 3D box downsampled features
+- This implementation inserts a learnable causal editor between:
+  - condition downsampler outputs
+  - UNet input concatenation
+- The base world model remains frozen.
+- Only the new causal module is trained.
+
+Core Architecture:
+1. Data-side causal inputs
+- Added to the transform / sequence collation:
+  - agent_tokens
+  - agent_mask
+  - ego_pose
+  - ego_motion
+  - scene_token
+
+2. CausalModule
+- File:
+  D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/causal_module.py
+- Internal components:
+  - Agent token encoder (MLP + masked pooling)
+  - Map summary encoder from pooled HDMap / box features
+  - Ego motion encoder
+  - Scene embedding for day / rain / night
+  - Camera fusion
+  - Temporal GRU
+  - Transition head for dynamic consistency
+  - Alignment projector
+  - Two LAM heads:
+    - hdmap_adapter
+    - box_adapter
+- Editing rule:
+  f' = f + alpha * (gamma * f + beta)
+- Important initialization:
+  - The final layers of both adapters are zero-initialized
+  - Therefore the initial behavior stays close to the original baseline
+
+3. Pipeline integration
+- File:
+  D:/DriveDreamer2-main/dreamer-models/dreamer_models/pipelines/drivedreamer2/pipeline_drivedreamer2.py
+- Added reusable helpers:
+  - _extract_raw_condition_features(...)
+  - _maybe_apply_causal_module(...)
+  - extended _prepare_condition_features(...)
+- Both paths now support optional:
+  - causal_module
+  - causal_inputs
+- Affected pipeline entrypoints:
+  - __call__(...)
+  - attack_generate(...)
+- If causal_module is not passed:
+  - existing normal inference behavior stays unchanged
+  - existing PhysCond-WMA attack behavior stays unchanged
+
+Implemented Files:
+- Modified:
+  - D:/DriveDreamer2-main/dreamer-models/dreamer_models/pipelines/drivedreamer2/pipeline_drivedreamer2.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/__init__.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_transforms.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_utils.py
+- Added:
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/causal_module.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/causal_runner_utils.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_trainer.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_tester.py
+  - D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/configs/drivedreamer2_cawm_wo_img.py
+
+Data Details:
+1. agent_tokens
+- Per camera, keep up to max_agents_per_camera objects
+- Token fields:
+  - x, y, z, l, h, w, yaw, vx, vz, class_id, attr_id, cam_id
+- Empty entries are zero-padded
+- agent_mask marks valid entries
+
+2. ego_motion
+- Computed in VideoCollator from sequence ego_pose
+- Uses frame-to-frame:
+  - dx
+  - dy
+  - dyaw
+- First frame is zero
+
+3. scene_token
+- Derived from scene_description:
+  - 0 = day/default
+  - 1 = rain
+  - 2 = night
+
+Training Runner:
+- Class:
+  drivedreamer2.DriveDreamer2_CausalTrainer
+- File:
+  D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_trainer.py
+
+Training Strategy:
+- Freeze:
+  - vae
+  - image_encoder
+  - unet
+  - grounding_downsampler
+  - box_downsampler
+- Train:
+  - CausalModule only
+- Training is single-step diffusion distillation, not full rollout training
+- For one sampled diffusion timestep:
+  - compute baseline noise_pred with frozen original condition features
+  - compute edited noise_pred with CAWM/LAM-edited features
+
+Implemented Losses:
+1. L_dyn
+- smooth_l1(predicted_next_state, stopgrad(next causal_state))
+
+2. L_inv
+- cyclic camera-panel roll invariance
+- compares causal states before / after rolling multiview panels
+
+3. L_align
+- smooth_l1(alignment_state, stopgrad(causal_state))
+
+4. L_wm
+- mse(edited_noise_pred, stopgrad(base_noise_pred))
+- preserves original generation behavior
+
+Checkpoint Behavior:
+- Normal accelerator checkpoint is saved under:
+  project_dir/models/checkpoint_epoch_*_step_*/
+- Additional causal weights are saved as:
+  causal_module.bin
+- The causal tester loads causal weights in this order:
+  1. DRIVEDREAMER2_CAUSAL_WEIGHT_PATH if provided
+  2. latest checkpoint/causal_module.bin
+  3. otherwise uses zero-initialized CAWM/LAM
+
+Inference Runner:
+- Class:
+  drivedreamer2.DriveDreamer2_CausalTester
+- File:
+  D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_tester.py
+- Behavior:
+  - prepares normal DriveDreamer2 condition inputs
+  - prepares causal_inputs
+  - loads causal_module.bin if available
+  - runs normal video generation with causal editing enabled
+  - saves generated multiview videos
+
+Config:
+- Main config file:
+  D:/DriveDreamer2-main/dreamer-train/projects/DriveDreamer2/configs/drivedreamer2_cawm_wo_img.py
+- Important assumptions:
+  - mode = wo_img
+  - in_channels of UNet stays 4
+  - causal editing only touches condition features, not latent channels directly
+
+Important Environment Variables:
+1. Data / pretrained paths
+- DRIVEDREAMER2_TRAIN_DATA
+- DRIVEDREAMER2_TEST_DATA
+- DRIVEDREAMER2_EMBED_MAP
+- DRIVEDREAMER2_WO_IMG_WEIGHT
+- DRIVEDREAMER2_SVD_PRETRAINED
+- DRIVEDREAMER2_TEXT_ENCODER_PRETRAINED
+- DRIVEDREAMER2_LOCAL_FILES_ONLY
+- DRIVEDREAMER2_GPU_IDS
+
+2. Causal experiment paths
+- DRIVEDREAMER2_CAUSAL_EXP_DIR
+- DRIVEDREAMER2_CAUSAL_SAVE_DIR
+- DRIVEDREAMER2_CAUSAL_WEIGHT_PATH
+
+3. Causal hyperparameters
+- DRIVEDREAMER2_CAUSAL_NUM_INF_STEPS
+- DRIVEDREAMER2_CAUSAL_MAX_EPOCHS
+- DRIVEDREAMER2_CAUSAL_RESUME
+- DRIVEDREAMER2_CAUSAL_STATE_DIM
+- DRIVEDREAMER2_CAUSAL_HIDDEN_DIM
+- DRIVEDREAMER2_CAUSAL_MAX_AGENTS
+- DRIVEDREAMER2_CAUSAL_ALPHA_HDMAP
+- DRIVEDREAMER2_CAUSAL_ALPHA_BOX
+- DRIVEDREAMER2_CAUSAL_LAMBDA_DYN
+- DRIVEDREAMER2_CAUSAL_LAMBDA_INV
+- DRIVEDREAMER2_CAUSAL_LAMBDA_ALIGN
+- DRIVEDREAMER2_CAUSAL_LAMBDA_WM
+- DRIVEDREAMER2_CAUSAL_LR
+- DRIVEDREAMER2_CAUSAL_WARMUP
+- DRIVEDREAMER2_CAUSAL_MAX_VIDEOS
+
+How To Sync On Server:
+1. Fresh clone
+- git clone https://github.com/axbhb/Causal-Latent-Alignment.git
+- cd Causal-Latent-Alignment
+
+2. If the repo already exists on server
+- git fetch origin
+- git checkout main
+- git pull origin main
+
+How To Launch:
+1. Train CAWM/LAM
+- python ./dreamer-train/projects/launch.py --project_name DriveDreamer2 --config_name drivedreamer2_cawm_wo_img --runners drivedreamer2.DriveDreamer2_CausalTrainer
+
+2. Test CAWM/LAM
+- python ./dreamer-train/projects/launch.py --project_name DriveDreamer2 --config_name drivedreamer2_cawm_wo_img --runners drivedreamer2.DriveDreamer2_CausalTester
+
+Suggested First Server Validation Order:
+1. Activate the correct Python environment
+- It must include at least:
+  - torch
+  - torchvision
+  - diffusers
+  - transformers
+  - accelerate
+  - mmengine
+  - nuscenes-devkit
+  - numpy
+  - pillow
+  - imageio
+
+2. Run a compile check
+- python -m py_compile dreamer-models/dreamer_models/pipelines/drivedreamer2/pipeline_drivedreamer2.py
+- python -m py_compile dreamer-train/projects/DriveDreamer2/drivedreamer2/causal_module.py
+- python -m py_compile dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_trainer.py
+- python -m py_compile dreamer-train/projects/DriveDreamer2/drivedreamer2/drivedreamer2_causal_tester.py
+
+3. Run a very small causal test first
+- Set:
+  - DRIVEDREAMER2_CAUSAL_MAX_VIDEOS=1
+  - DRIVEDREAMER2_LOCAL_FILES_ONLY=1 if pretrained files are already local
+- Then run the causal tester
+
+4. Run a very small causal train smoke test
+- Reduce sample count if needed
+- Start with 1 GPU
+- Optionally reduce:
+  - DRIVEDREAMER2_CAUSAL_HIDDEN_DIM
+  - DRIVEDREAMER2_CAUSAL_STATE_DIM
+- Launch the causal trainer and verify:
+  - loss_dyn finite
+  - loss_inv finite
+  - loss_align finite
+  - loss_wm finite
+  - checkpoint contains causal_module.bin
+
+5. After training smoke test
+- run the causal tester again
+- verify generated videos exist under save_dir
+
+What Was Validated Locally:
+- Static validation completed:
+  - py_compile passed for all newly added / modified Python files
+
+What Was NOT Validated Locally:
+- Runtime smoke tests were not completed in this desktop session
+- Reason:
+  - the available local Python interpreters did not have torch installed
+- Therefore:
+  - server-side runtime verification is the highest priority next step
+
+Known Caveats:
+1. This implementation is only for wo_img
+- img_cond and video_cond were intentionally left out of scope for this phase
+
+2. No explicit traffic-light branch yet
+- Current data path does not expose a dedicated signal variable cleanly
+- v1 only uses:
+  - HDMap
+  - 3D box
+  - ego motion
+  - scene token
+
+3. No intervention training yet
+- only dyn / inv / align / wm losses are implemented
+
+4. No full evaluation protocol yet
+- no intervention correctness benchmark
+- no full robustness benchmark
+- no paper-grade causal metrics
+
+5. Attack integration is interface-only for now
+- attack_generate(...) can accept causal_module / causal_inputs
+- but the full causal-vs-attack experimental protocol still needs server-side work
+
+Recommended Next Steps For Server Codex:
+1. Pull the repo from:
+  https://github.com/axbhb/Causal-Latent-Alignment.git
+2. Activate the correct environment and verify torch is available
+3. Run the causal tester with max_videos=1
+4. Run the causal trainer for a minimal smoke test
+5. Inspect whether:
+  - causal inputs have correct shapes
+  - causal_module.bin is produced
+  - generated videos still look structurally normal
+6. If training is stable, tune:
+  - lambda_inv
+  - lambda_align
+  - alpha_hdmap
+  - alpha_box
+  - state_dim / hidden_dim
+
+Short Task Summary For Next Codex Session:
+- Understand the new CAWM/LAM implementation and its insertion point in the DriveDreamer2 pipeline.
+- Verify the runtime environment on the server.
+- Run a causal inference smoke test.
+- Run a causal training smoke test.
+- Fix any shape / dtype / checkpoint / path issues.
+- Then iterate on hyperparameters and evaluation.
