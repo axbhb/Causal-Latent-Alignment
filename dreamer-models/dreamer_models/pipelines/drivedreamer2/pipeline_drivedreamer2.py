@@ -300,6 +300,92 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
             return torch.cat([torch.zeros_like(value), value], dim=0)
         return torch.cat([value, value], dim=0)
 
+    def _extract_raw_condition_features(self, input_dict, batch_size, height, width, device, prompt_dtype):
+        input_dict = input_dict or {}
+        condition_latents = None
+        mask_condition = None
+
+        img_cond = input_dict.get('img_cond', None)
+        if img_cond is not None:
+            img_cond = self._ensure_tensor(img_cond, device, torch.float16)
+            condition_latent = self.vae.encode(img_cond).latent_dist.sample()
+            condition_latent = condition_latent * self.vae.config.scaling_factor
+            condition_latent = condition_latent.to(self.dtype)[:, None]
+
+            condition_latents = torch.zeros(
+                (batch_size, self.frame_num, *condition_latent.shape[2:]),
+                dtype=self.dtype,
+                device=device,
+            )
+            condition_latents[:, 0] = condition_latent[:, 0]
+
+        video_cond = input_dict.get('video_cond', None)
+        if video_cond is not None:
+            video_cond = self._ensure_tensor(video_cond, device, torch.float16)
+            mask_condition = torch.zeros(
+                (self.frame_num, 6, 1, height, width // 6),
+                dtype=self.dtype,
+                device=video_cond.device,
+            )
+            mask_condition[:, 1] = 1
+            mask_condition = mask_condition.permute(0, 2, 3, 1, 4).flatten(3, 4)
+            mask_image = video_cond * mask_condition
+            mask_condition = torch.nn.functional.interpolate(
+                mask_condition,
+                size=(height // 8, width // 8),
+            )[None]
+            condition_latents = self.vae.encode(mask_image).latent_dist.sample()
+            condition_latents = condition_latents * self.vae.config.scaling_factor
+            condition_latents = condition_latents.to(self.dtype)[None]
+
+        grounding_features = None
+        grounding_downsampler_input = input_dict.get('grounding_downsampler_input', None)
+        if grounding_downsampler_input is not None:
+            grounding_downsampler_input = self._ensure_tensor(grounding_downsampler_input, device, prompt_dtype)
+            gd_device = self.grounding_downsampler.device
+            self.grounding_downsampler.to(device)
+            grounding_features = self.grounding_downsampler(grounding_downsampler_input)
+            self.grounding_downsampler.to(gd_device)
+            grounding_features = grounding_features.reshape(batch_size, self.frame_num, *grounding_features.shape[1:])
+
+        box_features = None
+        box_downsampler_input = input_dict.get('box_downsampler_input', None)
+        if box_downsampler_input is not None:
+            box_downsampler_input = self._ensure_tensor(box_downsampler_input, device, prompt_dtype)
+            bd_device = self.box_downsampler.device
+            self.box_downsampler.to(device)
+            box_features = self.box_downsampler(box_downsampler_input)
+            self.box_downsampler.to(bd_device)
+            box_features = box_features.reshape(batch_size, self.frame_num, *box_features.shape[1:])
+
+        return dict(
+            condition_latents=condition_latents,
+            mask_condition=mask_condition,
+            grounding_features=grounding_features,
+            box_features=box_features,
+        )
+
+    def _maybe_apply_causal_module(
+        self,
+        grounding_features,
+        box_features,
+        causal_module=None,
+        causal_inputs=None,
+        return_causal_details=False,
+    ):
+        if causal_module is None or causal_inputs is None:
+            return grounding_features, box_features, None
+
+        causal_outputs = causal_module(
+            grounding_features=grounding_features,
+            box_features=box_features,
+            causal_inputs=causal_inputs,
+            return_details=return_causal_details,
+        )
+        grounding_features = causal_outputs.get('edited_grounding_features', grounding_features)
+        box_features = causal_outputs.get('edited_box_features', box_features)
+        return grounding_features, box_features, causal_outputs
+
     def _prepare_prompt_context(
         self,
         prompt_embeddings,
@@ -385,65 +471,37 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
             num_grounding_steps=num_grounding_steps,
         )
 
-    def _prepare_condition_features(self, input_dict, batch_size, height, width, device, prompt_dtype, do_classifier_free_guidance):
-        condition_latents = None
-        mask_condition = None
+    def _prepare_condition_features(
+        self,
+        input_dict,
+        batch_size,
+        height,
+        width,
+        device,
+        prompt_dtype,
+        do_classifier_free_guidance,
+        causal_module=None,
+        causal_inputs=None,
+        return_causal_details=False,
+    ):
+        raw_features = self._extract_raw_condition_features(
+            input_dict=input_dict,
+            batch_size=batch_size,
+            height=height,
+            width=width,
+            device=device,
+            prompt_dtype=prompt_dtype,
+        )
+        grounding_features, box_features, causal_outputs = self._maybe_apply_causal_module(
+            raw_features['grounding_features'],
+            raw_features['box_features'],
+            causal_module=causal_module,
+            causal_inputs=causal_inputs,
+            return_causal_details=return_causal_details,
+        )
 
-        img_cond = input_dict.get('img_cond', None)
-        if img_cond is not None:
-            img_cond = self._ensure_tensor(img_cond, device, torch.float16)
-            condition_latent = self.vae.encode(img_cond).latent_dist.sample()
-            condition_latent = condition_latent * self.vae.config.scaling_factor
-            condition_latent = condition_latent.to(self.dtype)[:, None]
-
-            condition_latents = torch.zeros(
-                (batch_size, self.frame_num, *condition_latent.shape[2:]),
-                dtype=self.dtype,
-                device=device,
-            )
-            condition_latents[:, 0] = condition_latent[:, 0]
-
-        video_cond = input_dict.get('video_cond', None)
-        if video_cond is not None:
-            video_cond = self._ensure_tensor(video_cond, device, torch.float16)
-            mask_condition = torch.zeros(
-                (self.frame_num, 6, 1, height, width // 6),
-                dtype=self.dtype,
-                device=video_cond.device,
-            )
-            mask_condition[:, 1] = 1
-            mask_condition = mask_condition.permute(0, 2, 3, 1, 4).flatten(3, 4)
-            mask_image = video_cond * mask_condition
-            mask_condition = torch.nn.functional.interpolate(
-                mask_condition,
-                size=(height // 8, width // 8),
-            )[None]
-            condition_latents = self.vae.encode(mask_image).latent_dist.sample()
-            condition_latents = condition_latents * self.vae.config.scaling_factor
-            condition_latents = condition_latents.to(self.dtype)[None]
-
-        grounding_features = None
-        grounding_downsampler_input = input_dict.get('grounding_downsampler_input', None)
-        if grounding_downsampler_input is not None:
-            grounding_downsampler_input = self._ensure_tensor(grounding_downsampler_input, device, prompt_dtype)
-            gd_device = self.grounding_downsampler.device
-            self.grounding_downsampler.to(device)
-            grounding_features = self.grounding_downsampler(grounding_downsampler_input)
-            self.grounding_downsampler.to(gd_device)
-            grounding_features = grounding_features.reshape(batch_size, self.frame_num, *grounding_features.shape[1:])
-
-        box_features = None
-        box_downsampler_input = input_dict.get('box_downsampler_input', None)
-        if box_downsampler_input is not None:
-            box_downsampler_input = self._ensure_tensor(box_downsampler_input, device, prompt_dtype)
-            bd_device = self.box_downsampler.device
-            self.box_downsampler.to(device)
-            box_features = self.box_downsampler(box_downsampler_input)
-            self.box_downsampler.to(bd_device)
-            box_features = box_features.reshape(batch_size, self.frame_num, *box_features.shape[1:])
-
-        condition_latents = self._duplicate_for_cfg(condition_latents, do_classifier_free_guidance)
-        mask_condition = self._duplicate_for_cfg(mask_condition, do_classifier_free_guidance)
+        condition_latents = self._duplicate_for_cfg(raw_features['condition_latents'], do_classifier_free_guidance)
+        mask_condition = self._duplicate_for_cfg(raw_features['mask_condition'], do_classifier_free_guidance)
         grounding_features = self._duplicate_for_cfg(grounding_features, do_classifier_free_guidance, zero_uncond=True)
         box_features = self._duplicate_for_cfg(box_features, do_classifier_free_guidance, zero_uncond=True)
 
@@ -452,6 +510,9 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
             mask_condition=mask_condition,
             grounding_features=grounding_features,
             box_features=box_features,
+            raw_grounding_features=raw_features['grounding_features'],
+            raw_box_features=raw_features['box_features'],
+            causal_outputs=causal_outputs,
         )
 
     def _predict_noise(
@@ -546,6 +607,8 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
         output_type: Optional[str] = "pil",
         cross_attention_kwargs: Optional[Dict[str, Any]] = None,
         clip_latents: bool = False,
+        causal_module=None,
+        causal_inputs: Optional[Dict[str, Any]] = None,
         return_dict: bool = True,
     ):
         attack_config = copy.deepcopy(attack_config or {})
@@ -571,6 +634,8 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
                 output_type=output_type,
                 cross_attention_kwargs=cross_attention_kwargs,
                 clip_latents=clip_latents,
+                causal_module=causal_module,
+                causal_inputs=causal_inputs,
                 return_dict=True,
             )
             output = DriveDreamer2AttackOutput(
@@ -613,6 +678,8 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
             device=context['device'],
             prompt_dtype=context['prompt_embeddings'].dtype,
             do_classifier_free_guidance=context['do_classifier_free_guidance'],
+            causal_module=causal_module,
+            causal_inputs=causal_inputs,
         )
 
         clean_latents = context['latents'].clone()
@@ -669,6 +736,8 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
                 output_type=output_type,
                 cross_attention_kwargs=cross_attention_kwargs,
                 clip_latents=clip_latents,
+                causal_module=causal_module,
+                causal_inputs=causal_inputs,
                 return_dict=True,
             )
             output = DriveDreamer2AttackOutput(
@@ -870,6 +939,8 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
         cross_attention_kwargs: Optional[Dict[str, Any]] = None,
         video_condition: bool= False,
         clip_latents: bool = False,
+        causal_module=None,
+        causal_inputs: Optional[Dict[str, Any]] = None,
         return_dict: bool = True,
         first_frame: bool=False
     ):
@@ -949,177 +1020,52 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
         export_to_video(frames, "generated.mp4", fps=7)
         ```
         """
-        # 0. Default height and width to unet
-        height = height or self.unet.config.sample_size * self.vae_scale_factor
-        width = width or self.unet.config.sample_size * self.vae_scale_factor
-
-        num_frames = num_frames if num_frames is not None else self.unet.config.num_frames
-        
-        decode_chunk_size = decode_chunk_size if decode_chunk_size is not None else num_frames
-
-        # 1. Check inputs. Raise error if not correct
-        self.check_inputs(height, width)
-        self._cross_attention_kwargs = cross_attention_kwargs
-        # 2. Define call parameters
-        # 2. Define call parameters
-        
-        batch_size = prompt_embeddings.shape[0]
-        num_cams = batch_size
-        device = self._execution_device
-        # here `guidance_scale` is defined analog to the guidance weight `w` of equation (2)
-        # of the Imagen paper: https://arxiv.org/pdf/2205.11487.pdf . `guidance_scale = 1`
-        # corresponds to doing no classifier free guidance.
-        do_classifier_free_guidance = max_guidance_scale > 1.0
-
-        if do_classifier_free_guidance:
-            negative_prompt_embeddings = torch.zeros_like(prompt_embeddings)
-
-            # For classifier free guidance, we need to do two forward passes.
-            # Here we concatenate the unconditional and text embeddings into a single batch
-            # to avoid doing two forward passes
-            prompt_embeddings = torch.cat([negative_prompt_embeddings, prompt_embeddings])
-
-        # NOTE: Stable Diffusion Video was conditioned on fps - 1, which
-        # is why it is reduced here.
-        # See: https://github.com/Stability-AI/generative-models/blob/ed0997173f98eaf8f4edf7ba5fe8f15c6b877fd3/scripts/sampling/simple_video_sample.py#L188
-        fps = fps - 1
-
-        # 5. Get Added Time IDs
-        added_time_ids = self._get_add_time_ids(
-            fps,
-            motion_bucket_id,
-            noise_aug_strength,
-            prompt_embeddings.dtype,
-            batch_size,
-            num_videos_per_prompt,
-            do_classifier_free_guidance
+        context = self._prepare_prompt_context(
+            prompt_embeddings=prompt_embeddings,
+            height=height,
+            width=width,
+            num_frames=num_frames,
+            num_inference_steps=num_inference_steps,
+            min_guidance_scale=min_guidance_scale,
+            max_guidance_scale=max_guidance_scale,
+            fps=fps,
+            motion_bucket_id=motion_bucket_id,
+            noise_aug_strength=noise_aug_strength,
+            num_videos_per_prompt=num_videos_per_prompt,
+            scheduled_sampling_beta=scheduled_sampling_beta,
+            generator=generator,
+            latents=latents,
+            cross_attention_kwargs=cross_attention_kwargs,
         )
-        added_time_ids = added_time_ids.to(device)
+        decode_chunk_size = decode_chunk_size if decode_chunk_size is not None else context['num_frames']
 
-        # 4. Prepare timesteps
-        self.scheduler.set_timesteps(num_inference_steps, device=device)
-        timesteps = self.scheduler.timesteps
+        prompt_embeddings = context['prompt_embeddings']
+        added_time_ids = context['added_time_ids']
+        timesteps = context['timesteps']
+        latents = context['latents']
+        num_cams = context['num_cams']
+        do_classifier_free_guidance = context['do_classifier_free_guidance']
+        num_frames = context['num_frames']
+        num_grounding_steps = context['num_grounding_steps']
 
-        # 5. Prepare latent variables
-        num_channels_latents = self.vae.config.latent_channels
-        latents = self.prepare_latents(
-            batch_size * num_videos_per_prompt,
-            self.frame_num,
-            num_channels_latents,
-            height,
-            width,
-            prompt_embeddings.dtype,
-            device,
-            generator,
-            latents,
+        condition_features = self._prepare_condition_features(
+            input_dict=input_dict,
+            batch_size=context['batch_size'],
+            height=context['height'],
+            width=context['width'],
+            device=context['device'],
+            prompt_dtype=prompt_embeddings.dtype,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            causal_module=causal_module,
+            causal_inputs=causal_inputs,
         )
-        
-        condition_latents = None
-        mask_condition = None
 
-        img_cond = input_dict.get('img_cond',None)
-        if img_cond is not None:
-            img_cond=img_cond.half()
-            # img_cond = torch.tensor(
-            #     img_cond,
-            #     device=device,
-            #     dtype=prompt_embeddings.dtype,
-            # )
-            
-            condition_latent = self.vae.encode(img_cond).latent_dist.sample()
-            condition_latent = condition_latent * self.vae.config.scaling_factor
-            condition_latent = condition_latent.to(self.dtype)
-                
-            condition_latent = condition_latent[None]
-            condition_latents= torch.zeros_like(latents)
-            condition_latents[0,0] = condition_latent[0,0]
-            
-            if do_classifier_free_guidance:
-                condition_latents=torch.cat([condition_latents]*2)
-            
-                
-            # latents = torch.cat([latents,condition_latents],dim=2)
-            # sigmas = [0.2,0.2,0.5,0.8,0.5]
-            # noise = rand
-            # for i in range(num_cams):
-        
-        
-        video_cond = input_dict.get('video_cond',None)      
-        if video_cond is not None:
-            video_cond=video_cond.half()
-            mask_condition = torch.zeros((self.frame_num,6,1,height,width//6),dtype=self.dtype,device=video_cond.device)
-            mask_condition[:,1]=1
-            mask_condition = mask_condition.permute(0,2,3,1,4).flatten(3,4)
-            mask_image = video_cond*mask_condition
-            mask_condition = torch.nn.functional.interpolate(
-                mask_condition, size=(height // 8, width // 8)
-                )[None]
-            condition_latents = self.vae.encode(mask_image).latent_dist.sample()
-            condition_latents = condition_latents * self.vae.config.scaling_factor
-            condition_latents = condition_latents.to(self.dtype)
-            condition_latents = condition_latents[None]
-            if do_classifier_free_guidance:
-                condition_latents=torch.cat([condition_latents]*2)
-                mask_condition = torch.cat([mask_condition]*2)
-        # if do_classifier_free_guidance:
-        #     negative_latents = torch.zeros_like(latents)
+        condition_latents = condition_features['condition_latents']
+        mask_condition = condition_features['mask_condition']
+        grounding_downsampler_input = condition_features['grounding_features']
+        box_downsampler_input = condition_features['box_features']
 
-        #     # For classifier free guidance, we need to do two forward passes.
-        #     # Here we concatenate the unconditional and text embeddings into a single batch
-        #     # to avoid doing two forward passes
-        #     negative_latents = torch.cat([negative_latents, negative_latents])
-
-        grounding_downsampler_input = input_dict.get('grounding_downsampler_input', None)
-        if grounding_downsampler_input is not None:
-            grounding_downsampler_input = torch.tensor(
-                grounding_downsampler_input,
-                device=device,
-                dtype=prompt_embeddings.dtype,
-            )
-            # assert grounding_downsampler_input.shape[0] == batch_size
-            gd_device = self.grounding_downsampler.device
-            self.grounding_downsampler.to(device)
-            grounding_downsampler_input = self.grounding_downsampler(grounding_downsampler_input)
-            self.grounding_downsampler.to(gd_device)
-            grounding_downsampler_input = grounding_downsampler_input.reshape(batch_size, self.frame_num, *grounding_downsampler_input.shape[1:])
-            if do_classifier_free_guidance:
-                negative_grounding_downsampler_input = torch.zeros_like(grounding_downsampler_input)
-
-                # For classifier free guidance, we need to do two forward passes.
-                # Here we concatenate the unconditional and text embeddings into a single batch
-                # to avoid doing two forward passes
-                grounding_downsampler_input = torch.cat([negative_grounding_downsampler_input, grounding_downsampler_input])
-        box_downsampler_input = input_dict.get('box_downsampler_input', None)
-        if box_downsampler_input is not None:
-            box_downsampler_input = torch.tensor(
-                box_downsampler_input,
-                device=device,
-                dtype=prompt_embeddings.dtype,
-            )
-            # assert grounding_downsampler_input.shape[0] == batch_size
-            bd_device = self.box_downsampler.device
-            self.box_downsampler.to(device)
-            box_downsampler_input = self.box_downsampler(box_downsampler_input)
-            self.box_downsampler.to(bd_device)
-            box_downsampler_input = box_downsampler_input.reshape(batch_size, self.frame_num, *box_downsampler_input.shape[1:])
-            if do_classifier_free_guidance:
-                negative_box_downsampler_input = torch.zeros_like(box_downsampler_input)
-
-                # For classifier free guidance, we need to do two forward passes.
-                # Here we concatenate the unconditional and text embeddings into a single batch
-                # to avoid doing two forward passes
-                box_downsampler_input = torch.cat([negative_box_downsampler_input, box_downsampler_input])
-        
-        num_grounding_steps = int(scheduled_sampling_beta * len(timesteps))
         self.enable_fuser(True)
-        # 7. Prepare guidance scale
-        guidance_scale = torch.linspace(min_guidance_scale, max_guidance_scale, num_frames).unsqueeze(0)
-        guidance_scale = guidance_scale.to(device, latents.dtype)
-        guidance_scale = guidance_scale.repeat(batch_size * num_videos_per_prompt, 1)
-        guidance_scale = _append_dims(guidance_scale, latents.ndim)
-
-        self._guidance_scale = guidance_scale
-        # self._guidance_scale = max_guidance_scale
 
         # 8. Denoising loop
         num_warmup_steps = len(timesteps) - num_inference_steps * self.scheduler.order
@@ -1128,33 +1074,18 @@ class DriveDreamer2Pipeline(DiffusionPipeline,DriveDreamer2_LoaderMixin):
             for i, t in enumerate(timesteps):
                 if i == num_grounding_steps:
                     self.enable_fuser(False)
-                # expand the latents if we are doing classifier free guidance
-
-                latent_model_input = torch.cat([latents] * 2) if do_classifier_free_guidance else latents
-                
-                latent_model_input = self.scheduler.scale_model_input(latent_model_input, t)
-                
-                # Concatenate image_latents over channels dimention
-                if mask_condition is not None:
-                    latent_model_input=torch.cat([latent_model_input,mask_condition],dim=2)
-                if condition_latents is not None:
-                    latent_model_input=torch.cat([latent_model_input,condition_latents],dim=2)
-                latent_model_input = torch.cat([latent_model_input,grounding_downsampler_input,box_downsampler_input],dim=2)
-                
-                # predict the noise residual
-                noise_pred = self.unet(
-                    latent_model_input,
+                noise_pred = self._predict_noise(
+                    latents,
                     t,
-                    encoder_hidden_states=prompt_embeddings,
-                    added_time_ids=added_time_ids,
-                    num_cams=num_cams,
-                    return_dict=False,
-                )[0]
-
-                # perform guidance
-                if do_classifier_free_guidance:
-                    noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
-                    noise_pred = noise_pred_uncond + self.guidance_scale * (noise_pred_cond - noise_pred_uncond)
+                    prompt_embeddings,
+                    added_time_ids,
+                    num_cams,
+                    condition_latents=condition_latents,
+                    mask_condition=mask_condition,
+                    grounding_features=grounding_downsampler_input,
+                    box_features=box_downsampler_input,
+                    do_classifier_free_guidance=do_classifier_free_guidance,
+                )
 
                 # compute the previous noisy sample x_t -> x_t-1
                 latents = self.scheduler.step(noise_pred, t, latents).prev_sample

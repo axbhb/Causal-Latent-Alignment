@@ -19,6 +19,7 @@ class DriveDreamer2_Transform:
         embed_map_path = '/data/disk2/public/datasets/driveDreamerV2/nuscenes/clip_text_transform.pkl',
         text_embed_dim = 768,
         box_normal=False,
+        max_agents_per_camera=16,
     ):
         self.resolution = resolution
         self.gd_input_name = gd_input_name
@@ -26,6 +27,7 @@ class DriveDreamer2_Transform:
         self.bd_input_name = bd_input_name
         self.is_train = is_train
         self.resolution=resolution
+        self.max_agents_per_camera = max_agents_per_camera
         self.transform = transforms.Compose(
             [
                 transforms.Resize(resolution, interpolation=transforms.InterpolationMode.BILINEAR),
@@ -70,10 +72,104 @@ class DriveDreamer2_Transform:
             'movable_object.debris': None,
             'movable_object.pushable_pullable': None,
             }
+        self.class_token_map = {'unknown': 0}
+        for name in self.name_map:
+            if name not in self.class_token_map:
+                self.class_token_map[name] = len(self.class_token_map)
+        self.attr_token_map = {
+            'None': 0,
+            'cycle.with_rider': 1,
+            'cycle.without_rider': 2,
+            'pedestrian.moving': 3,
+            'pedestrian.standing': 4,
+            'pedestrian.sitting_lying_down': 5,
+            'vehicle.moving': 6,
+            'vehicle.parked': 7,
+            'vehicle.stopped': 8,
+        }
+        self.cam_id_map = {
+            'cam_front_left': 0,
+            'cam_front': 1,
+            'cam_front_right': 2,
+            'cam_back_right': 3,
+            'cam_back': 4,
+            'cam_back_left': 5,
+            'CAM_FRONT_LEFT': 0,
+            'CAM_FRONT': 1,
+            'CAM_FRONT_RIGHT': 2,
+            'CAM_BACK_RIGHT': 3,
+            'CAM_BACK': 4,
+            'CAM_BACK_LEFT': 5,
+        }
         self.box_skeleton=[[0,1],[1,2],[2,3],[3,0],
             [4,5],[5,6],[6,7],[7,4],
             [0,4],[1,5],[2,6],[3,7]]
         _, self.prompt_embed_map = mmengine.load(embed_map_path)
+
+    def _get_scene_token(self, scene_description):
+        description = str(scene_description).lower()
+        if 'rain' in description:
+            return 1
+        if 'night' in description:
+            return 2
+        return 0
+
+    def _get_ego_pose(self, data_dict):
+        ego2global = np.asarray(data_dict['calib']['ego2global'], dtype=np.float32)
+        translation = ego2global[:2, 3]
+        yaw = np.arctan2(ego2global[1, 0], ego2global[0, 0]).astype(np.float32)
+        return np.asarray([translation[0], translation[1], yaw], dtype=np.float32)
+
+    def _build_agent_tokens(self, data_dict):
+        tokens = np.zeros((self.max_agents_per_camera, 12), dtype=np.float32)
+        mask = np.zeros((self.max_agents_per_camera,), dtype=np.float32)
+
+        boxes3d = np.asarray(data_dict.get('boxes3d', np.zeros((0, 9), dtype=np.float32)), dtype=np.float32)
+        labels = list(data_dict.get('ori_labels3d', data_dict.get('labels3d', [])))
+        attributes = list(data_dict.get('attributes', []))
+        velocities = np.asarray(
+            data_dict.get('velocities', np.zeros((len(boxes3d), 2), dtype=np.float32)),
+            dtype=np.float32,
+        )
+
+        if boxes3d.shape[0] == 0:
+            return tokens, mask
+        if velocities.shape[0] != boxes3d.shape[0]:
+            velocities = np.zeros((boxes3d.shape[0], 2), dtype=np.float32)
+        if len(attributes) < boxes3d.shape[0]:
+            attributes = attributes + ['None'] * (boxes3d.shape[0] - len(attributes))
+        if len(labels) < boxes3d.shape[0]:
+            labels = labels + ['unknown'] * (boxes3d.shape[0] - len(labels))
+
+        distances = np.linalg.norm(boxes3d[:, :3], axis=1)
+        order = np.argsort(distances)[: self.max_agents_per_camera]
+        cam_id = float(self.cam_id_map.get(data_dict.get('cam_type', ''), 0))
+        for out_idx, src_idx in enumerate(order):
+            box = boxes3d[src_idx]
+            velocity = velocities[src_idx]
+            label = labels[src_idx]
+            attribute = attributes[src_idx]
+            class_id = float(self.class_token_map.get(label, 0))
+            attr_id = float(self.attr_token_map.get(attribute, 0))
+            tokens[out_idx] = np.asarray(
+                [
+                    box[0],
+                    box[1],
+                    box[2],
+                    box[3],
+                    box[4],
+                    box[5],
+                    box[7],
+                    velocity[0],
+                    velocity[1],
+                    class_id,
+                    attr_id,
+                    cam_id,
+                ],
+                dtype=np.float32,
+            )
+            mask[out_idx] = 1.0
+        return tokens, mask
 
     def generate_canvas_box(
         self,
@@ -161,6 +257,15 @@ class DriveDreamer2_Transform:
             new_data_dict['grounding_downsampler_input'] = gd_input
             if not self.is_train:
                 new_data_dict[self.gd_input_name] = data_dict[self.gd_input_name].resize(img_size)
+
+        agent_tokens, agent_mask = self._build_agent_tokens(data_dict)
+        scene_token = self._get_scene_token(data_dict.get('scene_description', ''))
+        ego_pose = self._get_ego_pose(data_dict)
+        new_data_dict['agent_tokens'] = agent_tokens
+        new_data_dict['agent_mask'] = agent_mask
+        new_data_dict['ego_pose'] = ego_pose
+        new_data_dict['ego_motion'] = np.zeros((3,), dtype=np.float32)
+        new_data_dict['scene_token'] = np.int64(scene_token)
 
         ori_labels = data_dict['ori_labels3d']
         idxs = []

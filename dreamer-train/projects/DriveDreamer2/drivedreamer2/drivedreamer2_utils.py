@@ -93,6 +93,19 @@ class VideoCollator(DefaultCollator):
                 img_cond_mask[:,0:1]], dim=1)
             batch_dict['img_cond_downsampler_input'] = img_cond
 
+        if 'ego_pose' in batch_dict:
+            ego_pose = batch_dict['ego_pose'].float()
+            batch_size = ego_pose.shape[0]
+            cam_num = max(1, batch_size // self.frame_num)
+            ego_pose = ego_pose.reshape(cam_num, self.frame_num, -1)[0]
+            ego_motion = torch.zeros((self.frame_num, 3), dtype=ego_pose.dtype)
+            if self.frame_num > 1:
+                ego_motion[1:, :2] = ego_pose[1:, :2] - ego_pose[:-1, :2]
+                delta_yaw = ego_pose[1:, 2] - ego_pose[:-1, 2]
+                ego_motion[1:, 2] = torch.atan2(torch.sin(delta_yaw), torch.cos(delta_yaw))
+            ego_motion = ego_motion.unsqueeze(0).repeat(cam_num, 1, 1).reshape(batch_size, 3)
+            batch_dict['ego_motion'] = ego_motion
+
         return batch_dict
 
 class VideoSampler(DefaultSampler):
